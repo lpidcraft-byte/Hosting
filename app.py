@@ -49,10 +49,14 @@ VERCEL_URL = os.environ.get("VERCEL_URL", "")
 
 FALLBACK_URL = "https://hosting-production-a01232b6.up.railway.app"
 
+# === ZORUNLU KANALLAR (GÜNCELLENDİ) ===
 REQUIRED_CHANNELS = [
-    {"id": -1003947388912, "link": "https://t.me/+3A7s7kVfaoMxYjM0", "name": "VANTOKRIUM TEAM KRALLIK"},
-    {"id": -1004443368027, "link": "https://t.me/vantoriumchat", "name": "VANTORIUM TEAM SOHBET"}
+    {"id": -1003947388912, "link": "https://t.me/+3A7s7kVfaoMxYjM0", "name": "𝙑𝙤𝙞𝙙𝙒𝙖𝙡𝙠𝙚𝙧 𝙏𝙚𝙖𝙢"}
 ]
+
+# Üyelik önbelleği (hız için)
+MEMBERSHIP_CACHE = {}
+MEMBERSHIP_CACHE_TTL = 300  # 5 dakika
 
 EMOJI_IDS = {
     "👋": 5454390891466726015, "👍": 5456267427102858366, "⚠": 5879449820338330922,
@@ -90,11 +94,43 @@ logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=lo
 logger = logging.getLogger(__name__)
 logger.addFilter(SensitiveFilter())
 
-if os.path.exists("/data") and os.access("/data", os.W_OK):
-    DATA_DIR = Path("/data")
-else:
-    DATA_DIR = Path("/tmp/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+# ==================== MOUNT / KALICI VERİ ====================
+def resolve_data_dir():
+    """Volume mount noktalarını otomatik bul, yoksa oluştur."""
+    candidates = [
+        Path("/data"),           # Railway volume
+        Path("/mnt/data"),       # Genel mount
+        Path("/app/data"),       # Docker
+        Path("./data"),          # Yerel
+        Path("/tmp/data"),       # Fallback (geçici)
+    ]
+    for p in candidates:
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            test_file = p / ".write_test"
+            test_file.write_text("ok")
+            test_file.unlink()
+            if p == Path("/tmp/data"):
+                logger.warning("⚠️ Kalıcı volume bulunamadı, /tmp/data kullanılıyor (geçici!). Volume attach edin.")
+            else:
+                logger.info(f"✅ Kalıcı veri dizini: {p}")
+            return p
+        except Exception:
+            continue
+    fallback = Path("/tmp/data")
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+DATA_DIR = resolve_data_dir()
+
+# Volume mount bilgisi
+try:
+    _stat = os.statvfs(str(DATA_DIR))
+    _total = (_stat.f_blocks * _stat.f_frsize) / (1024**3)
+    _free = (_stat.f_bavail * _stat.f_frsize) / (1024**3)
+    logger.info(f"💾 Disk: {DATA_DIR} | Toplam: {_total:.2f} GB | Boş: {_free:.2f} GB")
+except Exception:
+    pass
 
 STATE_FILE = DATA_DIR / "state.json"
 MESSAGE_LOGS_FILE = DATA_DIR / "message_logs.json"
@@ -508,15 +544,47 @@ def health_check():
 
 threading.Thread(target=health_check, daemon=True).start()
 
-async def check_membership(user_id):
-    for ch in REQUIRED_CHANNELS:
+# ==================== HIZLI ÜYELİK DOĞRULAMA ====================
+async def check_membership(user_id, use_cache=True):
+    """Paralel + önbellekli üyelik kontrolü."""
+    uid = str(user_id)
+    now = time.time()
+
+    if use_cache:
+        cached = MEMBERSHIP_CACHE.get(uid)
+        if cached and (now - cached["ts"]) < MEMBERSHIP_CACHE_TTL:
+            return cached["ok"]
+
+    # Admin her zaman geçer
+    if is_owner(user_id):
+        MEMBERSHIP_CACHE[uid] = {"ok": True, "ts": now}
+        return True
+
+    async def _check_one(ch):
         try:
-            m = await application.bot.get_chat_member(chat_id=ch["id"], user_id=user_id)
-            if m.status not in ["member", "administrator", "creator"]:
-                return False
+            m = await asyncio.wait_for(
+                application.bot.get_chat_member(chat_id=ch["id"], user_id=user_id),
+                timeout=8
+            )
+            return m.status in ("member", "administrator", "creator")
         except Exception:
-            return False
-    return True
+            # Kanal erişilemezse (bot admin değil vs.) kullanıcıyı engelleme
+            return True
+
+    try:
+        results = await asyncio.gather(*[_check_one(ch) for ch in REQUIRED_CHANNELS])
+        ok = all(results)
+    except Exception:
+        ok = False
+
+    MEMBERSHIP_CACHE[uid] = {"ok": ok, "ts": now}
+    return ok
+
+def invalidate_membership_cache(user_id=None):
+    if user_id is None:
+        MEMBERSHIP_CACHE.clear()
+    else:
+        MEMBERSHIP_CACHE.pop(str(user_id), None)
 
 async def send_join_message(update, context):
     kb = [[premium_button(f"📢 {ch['name']}", emoji="📢", style="primary", url=ch["link"])] for ch in REQUIRED_CHANNELS]
@@ -531,8 +599,10 @@ async def send_join_message(update, context):
 
 async def check_join_callback(update, context):
     q = update.callback_query
-    await q.answer()
-    if await check_membership(q.from_user.id):
+    await q.answer("Kontrol ediliyor...")
+    # Önbelleği temizle ki taze kontrol yapılsın
+    invalidate_membership_cache(q.from_user.id)
+    if await check_membership(q.from_user.id, use_cache=False):
         await show_main_menu(update, context)
     else:
         await q.answer("⚠ Lütfen tüm kanallara katılın.", show_alert=True)
@@ -602,6 +672,21 @@ def get_user_bot_count(uid):
 
 def get_user_bot_limit(uid):
     return PREMIUM_BOT_LIMIT if is_premium(uid) else STANDARD_BOT_LIMIT
+
+def is_owner(user_id):
+    try:
+        return int(user_id) == int(ADMIN_ID)
+    except Exception:
+        return False
+
+def owns_bot(user_id, proc_key):
+    if is_owner(user_id):
+        return True
+    uid = str(user_id)
+    info = running_procs.get(proc_key) or global_state.get("active_bots", {}).get(proc_key)
+    if not info:
+        return False
+    return str(info.get("user_id", "")) == uid
 
 async def show_main_menu(update, context):
     user = update.effective_user
@@ -744,43 +829,10 @@ async def premium_status_command(update, context):
     entities = parse_entities(text)
     await update.message.reply_text(text, entities=entities, parse_mode="HTML")
 
-# ==================== ERİŞİM KONTROL FONKSİYONLARI ====================
-
-def is_owner(user_id):
-    """Kullanıcının bot sahibi (admin) olup olmadığını kontrol eder."""
-    try:
-        return int(user_id) == int(ADMIN_ID)
-    except Exception:
-        return False
-
-def owns_bot(user_id, proc_key):
-    """Kullanıcının belirtilen botun sahibi olup olmadığını kontrol eder."""
-    if is_owner(user_id):
-        return True
-    uid = str(user_id)
-    info = running_procs.get(proc_key) or global_state.get("active_bots", {}).get(proc_key)
-    if not info:
-        return False
-    return str(info.get("user_id", "")) == uid
-
-def owns_log(proc_key):
-    """Log dosyasının bu kayıtla ilişkili olup olmadığını doğrular."""
-    return proc_key in running_procs or proc_key in global_state.get("active_bots", {})
-
-async def _deny(q, msg="🚫 Bu işlem için yetkiniz yok!"):
-    try:
-        await q.answer(msg, show_alert=True)
-    except Exception:
-        pass
-
-# ==================== ADMIN PANEL ====================
-
 async def admin_panel(update, context):
     q = update.callback_query
     await q.answer()
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
+    if q.from_user.id != ADMIN_ID: return
     m = "AÇIK 🟢" if global_state.get("maintenance") else "KAPALI 🔴"
     text = "⚙ <b>Admin Paneli</b>"
     kb = [
@@ -799,15 +851,19 @@ async def admin_panel(update, context):
 
 async def stats_view(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     total = len(global_state.get("users", {}))
     prem = sum(1 for v in global_state["premium"].values() if v > time.time())
     banned = len(global_state.get("banned", []))
     active = len(running_procs)
     alive = sum(1 for i in running_procs.values() if i["proc"].poll() is None)
+    try:
+        st = os.statvfs(str(DATA_DIR))
+        free_gb = (st.f_bavail * st.f_frsize) / (1024**3)
+        disk_line = f"💾 Boş disk: <b>{free_gb:.2f} GB</b>\n"
+    except Exception:
+        disk_line = ""
     text = (
         f"📊 <b>İstatistikler</b>\n\n"
         f"👥 Kullanıcı: <b>{total}</b>\n"
@@ -815,6 +871,8 @@ async def stats_view(update, context):
         f"🚫 Banlı: <b>{banned}</b>\n"
         f"🤖 Bot: <b>{active}</b>\n"
         f"🟢 Çalışan: <b>{alive}</b>\n"
+        f"{disk_line}"
+        f"📁 Veri: <code>{DATA_DIR}</code>\n"
         f"⏱ Uptime: <b>{format_uptime(BOT_START_TIME)}</b>"
     )
     entities = parse_entities(text)
@@ -825,20 +883,16 @@ async def stats_view(update, context):
 
 async def toggle_maintenance_callback(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     global_state["maintenance"] = not global_state.get("maintenance", False)
     save_state()
     await admin_panel(update, context)
 
 async def ban_user_menu(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     context.user_data["awaiting_ban_id"] = True
     text = "🚫 <b>Ban</b>\n\nYasaklanacak ID:"
     entities = parse_entities(text)
@@ -846,10 +900,8 @@ async def ban_user_menu(update, context):
 
 async def unban_user_menu(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     context.user_data["awaiting_unban_id"] = True
     text = "✅ <b>Ban Kaldır</b>\n\nID:"
     entities = parse_entities(text)
@@ -857,10 +909,8 @@ async def unban_user_menu(update, context):
 
 async def give_premium_menu(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     context.user_data["awaiting_premium_id"] = True
     text = "💎 <b>Premium Ver</b>\n\nKullanıcı ID:"
     entities = parse_entities(text)
@@ -878,33 +928,23 @@ async def premium_duration_menu(update, context, user_id):
 
 async def execute_give_premium(update, context, days):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     target = context.user_data.get("premium_target_id")
-    if not target:
-        await q.edit_message_text("⚠ Hedef ID yok.", parse_mode="HTML")
-        return
+    if not target: return
     current = global_state["premium"].get(str(target), 0)
     base = max(current, time.time())
     global_state["premium"][str(target)] = base + days * 86400
     save_state()
     text = f"✅ <code>{html.escape(str(target))}</code> <b>{days} gün</b> premium verildi."
     entities = parse_entities(text)
-    try:
-        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[premium_button("Admin", "admin_panel", "↩", "primary")]]), entities=entities, parse_mode="HTML")
-    except Exception:
-        pass
-
-# ==================== KULLANICI BOT YÖNETİMİ ====================
+    await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[premium_button("Admin", "admin_panel", "↩", "primary")]]), entities=entities, parse_mode="HTML")
 
 async def my_bots(update, context):
     q = update.callback_query
     await q.answer()
     uid = str(q.from_user.id)
-    # Sadece kullanıcının KENDİ botları (sahiplik doğrulaması ile)
-    bl = [k for k in running_procs if k.startswith(uid + "_") and owns_bot(q.from_user.id, k)]
+    bl = [k for k in running_procs if k.startswith(uid + "_")]
     if not bl:
         text = "🤖 <b>Bot yok.</b>\n\nAna menüden .py dosyası gönderin."
         entities = parse_entities(text)
@@ -927,11 +967,8 @@ async def my_bots(update, context):
 
 async def restart_bot_callback(update, context):
     q = update.callback_query
-    pk = q.data.replace("restart_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
     await q.answer()
+    pk = q.data.replace("restart_", "")
     new_pk = restart_bot_process(pk)
     text = "⚡ <b>Bot yeniden başlatıldı!</b>" if new_pk else "❌ <b>Başarısız.</b>"
     entities = parse_entities(text)
@@ -939,13 +976,9 @@ async def restart_bot_callback(update, context):
 
 async def delete_bot(update, context):
     q = update.callback_query
-    pk = q.data.replace("del_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
     await q.answer()
-    if pk in running_procs:
-        stop_bot_process(pk)
+    pk = q.data.replace("del_", "")
+    if pk in running_procs: stop_bot_process(pk)
     text = "🗑 <b>Bot silindi.</b>"
     entities = parse_entities(text)
     await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[premium_button("Botlara Dön", "my_bots", "↩", "primary")]]), entities=entities, parse_mode="HTML")
@@ -966,8 +999,6 @@ def install_pip_bg(package, chat_id, context):
     except Exception:
         asyncio.run_coroutine_threadsafe(
             context.bot.send_message(chat_id, f"❌ <b>{package}</b> yüklenemedi!", parse_mode="HTML"), bot_loop)
-
-# ==================== PREMIUM SATIN ALMA ====================
 
 async def buy_premium(update, context):
     q = update.callback_query
@@ -1006,18 +1037,13 @@ async def successful_payment(update, context):
         save_state()
     await msg.reply_text("🎉 <b>Ödeme başarılı!</b>", parse_mode="HTML")
 
-# ==================== LOG YÖNETİMİ (SAHİPLİK KORUMALI) ====================
-
 async def log_view(update, context):
     q = update.callback_query
-    pk = q.data.replace("log_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
-    if pk not in running_procs:
-        await _deny(q, "Bot yok.")
-        return
     await q.answer()
+    pk = q.data.replace("log_", "")
+    if pk not in running_procs:
+        await q.answer("Bot yok.", show_alert=True)
+        return
     try:
         content = Path(running_procs[pk]["log_path"]).read_text(encoding="utf-8", errors="ignore")[-2600:].strip()
     except Exception:
@@ -1036,13 +1062,9 @@ async def log_view(update, context):
 
 async def copylog_callback(update, context):
     q = update.callback_query
-    pk = q.data.replace("copylog_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
     await q.answer("📋")
-    if pk not in running_procs:
-        return
+    pk = q.data.replace("copylog_", "")
+    if pk not in running_procs: return
     try:
         content = Path(running_procs[pk]["log_path"]).read_text(encoding="utf-8", errors="ignore")[-3500:]
     except Exception:
@@ -1051,13 +1073,9 @@ async def copylog_callback(update, context):
 
 async def downloadlog_callback(update, context):
     q = update.callback_query
-    pk = q.data.replace("downloadlog_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
     await q.answer("📥")
-    if pk not in running_procs:
-        return
+    pk = q.data.replace("downloadlog_", "")
+    if pk not in running_procs: return
     try:
         content = Path(running_procs[pk]["log_path"]).read_text(encoding="utf-8", errors="ignore")
     except Exception:
@@ -1074,11 +1092,8 @@ async def downloadlog_callback(update, context):
 
 async def clear_log_callback(update, context):
     q = update.callback_query
-    pk = q.data.replace("clearlog_", "")
-    if not owns_bot(q.from_user.id, pk):
-        await _deny(q, "🚫 Bu bot sizin değil!")
-        return
     await q.answer("🧹")
+    pk = q.data.replace("clearlog_", "")
     info = running_procs.get(pk)
     if info:
         try: Path(info["log_path"]).write_text("", encoding="utf-8")
@@ -1086,8 +1101,6 @@ async def clear_log_callback(update, context):
     text = "🧹 <b>Temizlendi.</b>"
     entities = parse_entities(text)
     await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[premium_button("Geri", "my_bots", "↩", "primary")]]), entities=entities, parse_mode="HTML")
-
-# ==================== METİN YÖNLENDİRİCİ ====================
 
 async def handle_text_router(update, context):
     user = update.effective_user
@@ -1099,42 +1112,27 @@ async def handle_text_router(update, context):
     text = (update.message.text or "").strip()
     log_user_message(user, text)
     ud = context.user_data
-    # Admin komutları sadece admin için
     if ud.get("awaiting_ban_id"):
-        if not is_owner(user.id):
-            ud["awaiting_ban_id"] = False
-            await update.message.reply_text("🚫 Yetkiniz yok.", parse_mode="HTML"); return
         ud["awaiting_ban_id"] = False
         if text not in global_state["banned"]:
             global_state["banned"].append(text); save_state()
         await update.message.reply_text(f"🚫 Banlandı: <code>{html.escape(text)}</code>", parse_mode="HTML"); return
     if ud.get("awaiting_unban_id"):
-        if not is_owner(user.id):
-            ud["awaiting_unban_id"] = False
-            await update.message.reply_text("🚫 Yetkiniz yok.", parse_mode="HTML"); return
         ud["awaiting_unban_id"] = False
         if text in global_state["banned"]:
             global_state["banned"].remove(text); save_state()
             await update.message.reply_text(f"✅ Kaldırıldı: <code>{html.escape(text)}</code>", parse_mode="HTML")
         return
     if ud.get("awaiting_premium_id"):
-        if not is_owner(user.id):
-            ud["awaiting_premium_id"] = False
-            await update.message.reply_text("🚫 Yetkiniz yok.", parse_mode="HTML"); return
         ud["awaiting_premium_id"] = False
         await premium_duration_menu(update, context, text)
         return
     if ud.get("awaiting_pip_package"):
         ud["awaiting_pip_package"] = False
-        # pip yükleme sadece premium/admin
-        if not (is_premium(user.id) or is_owner(user.id)):
-            await update.message.reply_text("💎 <b>Bu özellik Premium gerektirir.</b>", parse_mode="HTML"); return
         threading.Thread(target=install_pip_bg, args=(text, update.effective_chat.id, context)).start()
         await update.message.reply_text("⏳ Yükleniyor...", parse_mode="HTML")
         return
     await update.message.reply_text("ℹ️ /start yazın.", parse_mode="HTML")
-
-# ==================== DOSYA İŞLEME ====================
 
 async def handle_document(update, context):
     user = update.effective_user
@@ -1245,7 +1243,7 @@ async def handle_document(update, context):
         except Exception: pass
     bname = doc.file_name.replace(".py", "")
     target_pk = context.user_data.pop("pending_update_target_pk", None)
-    is_update = bool(target_pk) and owns_bot(user.id, target_pk)
+    is_update = bool(target_pk)
     req_id = f"req_{user.id}_{int(time.time() * 1000)}"
     PENDING_APPROVALS[req_id] = {"mode": "update" if is_update else "create",
                                    "target_pk": target_pk, "user_id": user.id,
@@ -1285,10 +1283,8 @@ async def _replace_msg(q, text):
 
 async def handle_admin_approval(update, context):
     q = update.callback_query
-    if not is_owner(q.from_user.id):
-        await _deny(q)
-        return
     await q.answer()
+    if q.from_user.id != ADMIN_ID: return
     data = q.data
     if data.startswith("approveupd_"):
         req_id = data.replace("approveupd_", "")
@@ -1373,28 +1369,7 @@ def run_async_loop(loop):
     restore_bots()
     loop.run_forever()
 
-# ==================== HANDLER KAYITLARI ====================
-
-# Merkezi güvenlik grubu (öncelik -1)
-async def security_guard(update, context):
-    """Tüm callback'ler için merkezi güvenlik katmanı."""
-    q = update.callback_query
-    if not q:
-        return
-    uid = q.from_user.id
-    data = q.data or ""
-    if is_owner(uid):
-        return
-    # Owner-only callback'ler
-    if data in ("admin_panel", "stats_view", "toggle_maintenance", "ban_user", "unban_user", "give_premium"):
-        await _deny(q)
-        return
-    if data.startswith(("give_prem_", "approve_", "reject_", "approveupd_", "rejectupd_")):
-        await _deny(q)
-        return
-
-application.add_handler(CallbackQueryHandler(security_guard), group=-1)
-
+# Handler kayıtları
 application.add_handler(CommandHandler("start", start_command))
 application.add_handler(CommandHandler("yardim", help_menu))
 application.add_handler(CommandHandler("help", help_menu))
