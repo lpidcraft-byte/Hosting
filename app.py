@@ -37,7 +37,7 @@ from telegram.ext import (
     MessageHandler, filters, ContextTypes, PreCheckoutQueryHandler
 )
 
-MAIN_BOT_TOKEN = "9083299742:AAGFQ3OAzLSe9LF3cZb3tyoptTfQt0MtgQU"
+MAIN_BOT_TOKEN = "9051418536:AAEiWjLq5wd3Mlds9INPby3-QK3y4QOeSEQ"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", MAIN_BOT_TOKEN)
 ADMIN_ID = 8913966694
 
