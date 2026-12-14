@@ -38,7 +38,7 @@ from telegram.ext import (
 )
 
 # ==================== SABİT AYARLAR ====================
-MAIN_BOT_TOKEN = "9051418536:AAEiWjLq5wd3Mlds9INPby3-QK3y4QOeSEQ"
+MAIN_BOT_TOKEN = "9257648331:AAH2bWj-3kDKge7RxDg7iH8GulgKXnAL-rg"
 BOT_TOKEN = MAIN_BOT_TOKEN
 ADMIN_ID = 8913966694
 PUBLIC_URL = "https://hosting-production-b83acd7e.up.railway.app"
